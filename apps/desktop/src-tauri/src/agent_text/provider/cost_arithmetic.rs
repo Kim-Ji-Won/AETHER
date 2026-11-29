@@ -178,4 +178,5 @@ fn add_cost(a: u128, b: u128) -> CostResult<u128> {
     a.checked_add(b).ok_or(CostError::Overflow)
 }
 
+mod reservation;
 mod tests;
