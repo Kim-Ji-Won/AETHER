@@ -47,6 +47,6 @@ Clock은 replay·guard·예산 거부 전에도 관찰한다. 역행·불명·ep
 
 G5-T01~T04의 기존 산술과 G5-T06·T07·T08·T12의 메모리 하위 범위만 검증했다. G5-T05·T09~T11, Frontend·Typecheck·packaged GUI·signed release는 **NOT_RUN**이다. 과거 Linux TLS 포함 153 PASS / 1 FAIL 기록은 유지한다. 실제 다중 thread/process 경쟁, DB 원자성, durable commit·ACK·복구, 정산·환불, Host 전송은 검증 범위 밖이다. 제품 G3 journal과 G4 Native Consent는 NOT_IMPLEMENTED, G6 제품 정책은 OPEN DECISION이다. `ProviderDisabled`·`DisabledCredentials` 경계를 유지한다.
 
-P0 두 브랜치와 스냅샷 및 기존 manifest의 기록값을 읽기 전용으로 대조했다. 이전 checkout 경로에서 고정 앱·실행 파일·원본 289개·추가 64/14/48개와 manifest 실물을 확인할 수 없어 **UNAVAILABLE**이다. E5b/E5c PARTIAL, E5d ADR PROPOSED, 전역 Runtime 미선정이다. P1 복구 후보 8개·11개와 Visual Lab 소스 10개·Git 시각 자료 25개는 Git 객체로 확인했다. 별도 검토 자료 22개는 이번 관찰에서 모두 dataless이므로 **METADATA_ONLY**다. 누락 checkout 3곳·과거 앱 번들 전체의 원본 동일성은 미확인이다.
+P0 두 브랜치와 스냅샷 및 기존 manifest의 기록값을 읽기 전용으로 대조했다. 이전 checkout 경로에서 고정 앱·실행 파일·원본 289개·추가 64/14/48개와 manifest 실물을 확인할 수 없어 **UNAVAILABLE**이다. E5b/E5c PARTIAL, E5d ADR PROPOSED, 전역 Runtime 미선정이다. P1 복구 후보 8개·11개와 Visual Lab 소스 10개·Git 시각 자료 25개는 Git 객체로 확인했다. G5.2a 검증의 최초 관찰에서는 ZIP을 포함한 별도 검토 자료 22개가 모두 dataless였다. 최종 관찰에서는 폴더 내 자료 21개가 **METADATA_ONLY**였고, ZIP 1개는 이전 경로에서 **UNAVAILABLE**이었다. 변동 원인은 미확정이다. 누락 checkout 3곳·과거 앱 번들 전체의 원본 동일성은 미확인이다.
 
 복구가 필요하면 독립 검토 후 이 4파일 변경만 되돌리는 별도 승인 PR을 사용한다. 제품 데이터 migration은 없다.
