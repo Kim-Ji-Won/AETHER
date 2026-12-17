@@ -149,12 +149,19 @@ struct Record {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct Accounts {
     records: BTreeMap<u64, Record>,
+    finalized: std::collections::BTreeSet<u64>,
     operations: BTreeMap<(Owner, u64), u64>,
     days: BTreeMap<(u64, u64), u128>,
     months: BTreeMap<(u64, u8), u128>,
     traffic: BTreeMap<(u64, u64, u64), Traffic>,
     shapes: BTreeMap<u64, Window>,
     sequence: u64,
+}
+
+impl Accounts {
+    fn outstanding(&self) -> bool {
+        self.records.keys().any(|id| !self.finalized.contains(id))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,8 +256,8 @@ impl Book {
         match self.inspect(req) {
             Ok(Inspection::Existing(old)) => Outcome::Observed(old),
             Err(reason) => Outcome::Rejected(reason),
-            // Every committed record carries an unresolved obligation in this phase.
-            Ok(Inspection::Vacant(ref entry)) if !entry.book.accounts.records.is_empty() => Outcome::Rejected(Reason::Outstanding),
+            // A zero amount still blocks. Finalization never removes the original record.
+            Ok(Inspection::Vacant(ref entry)) if entry.book.accounts.outstanding() => Outcome::Rejected(Reason::Outstanding),
             Ok(Inspection::Vacant(entry)) => entry.reserve(),
         }
     }
@@ -321,4 +328,5 @@ impl Change {
     }
 }
 
+mod lifecycle;
 mod tests;
