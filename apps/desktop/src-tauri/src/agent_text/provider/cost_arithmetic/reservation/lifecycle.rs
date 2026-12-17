@@ -100,6 +100,7 @@ enum Error {
     Refused(Reason),
     Invalid,
     UnknownUsage,
+    CapExceeded,
     Conflict,
     Stopped(Stop),
     Quarantined,
@@ -139,6 +140,17 @@ impl Lifecycle {
         if let Some(stop) = self.view.stop { return Err(Error::Stopped(stop)); }
         if !self.view.conflicts.is_empty() { return Err(Error::Conflict); }
         if !self.view.unknown.is_empty() { return Err(Error::UnknownUsage); }
+        Ok(())
+    }
+
+    // A final adjustment settles money only. The original usage remains binding
+    // across all scopes and periods. Keep this out of the shared evidence path.
+    fn check_caps(&self) -> ResultOf<()> {
+        if self.journal.entries.values().any(|row| {
+            matches!(row.ticket.action, Action::Usage(report) if report.exceeded)
+        }) {
+            return Err(Error::CapExceeded);
+        }
         Ok(())
     }
 
@@ -198,6 +210,7 @@ impl Lifecycle {
             return Ok(old);
         }
         self.safety()?;
+        self.check_caps()?;
         if self.view.declined.values().any(|t| t.request.attempt == request.attempt) {
             return Err(Reason::BindingConflict.into());
         }
@@ -341,6 +354,7 @@ impl Lifecycle {
         self.safety()?;
         let revision = t.prior.checked_add(1).ok_or_else(|| self.book.lock(Lock::Sequence))?;
         if t.action == Action::ReserveIntent {
+            self.check_caps()?;
             match self.quote(t.request) {
                 Err(error) => { self.decline(t); return Err(error); }
                 Ok(bound) if bound != t.bound => {
@@ -425,7 +439,7 @@ impl Lifecycle {
         let c = &self.book.catalog;
         let v = request.versions;
         let utc = self.book.clock.previous.utc;
-        self.safety().is_ok() && self.view.pending.is_none()
+        self.safety().is_ok() && self.check_caps().is_ok() && self.view.pending.is_none()
             && self.view.acknowledged.contains(&request.operation)
             && row.original == r && row.ticket.action == Action::ReserveIntent
             && row.revision == self.journal.revision

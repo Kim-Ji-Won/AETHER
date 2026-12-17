@@ -365,6 +365,60 @@ fn b1_b3_usage_is_not_a_refund_and_cap_excess_is_independent() {
 }
 
 #[test]
+fn b3_c4_exceeded_survives_final_adjustment() {
+    let token_only = Usage { input: 129, output: 0, total_tokens: 129, ..HIGH };
+    for (input, estimate, held) in [(token_only, 129, 579), (HIGH, 600, 600)] {
+        let mut m = reserved(MAX);
+        let original = m.book.observe(1).unwrap();
+        let usage = act!(m.submit_usage(R, 2, Some(input))).unwrap();
+        let reported = publish(&mut m, usage);
+        let report = m.journal.usage(1).unwrap();
+        assert_eq!((report.estimate, report.exceeded, m.held(1)), (estimate, true, Some(held)));
+
+        // The cap blocks new work, not evidence for the existing attempt.
+        let proof = evidence(&mut m, 3, 150);
+        let adjustment = act!(m.submit_adjustment(proof)).unwrap();
+        let billed = act!(m.write(adjustment, None)).unwrap();
+        assert_eq!((billed.before, billed.after, m.held(1)), (held, 150, Some(held)));
+        assert_eq!(act!(m.submit_usage(R, 2, Some(input))), Ok(usage));
+        assert_eq!(act!(m.observe_ack(reported)), Ok(false));
+        assert_eq!(m.view.pending, Some(adjustment));
+        assert_eq!(act!(m.observe_ack(billed)), Ok(true));
+
+        assert!(m.view.pending.is_none() && !m.book.accounts.outstanding());
+        assert!(m.safety().is_ok());
+        assert_eq!(m.held(1), Some(150));
+        assert_eq!(m.book.accounts.days[&(1, 0)], 150);
+        assert_eq!(m.book.accounts.months[&(1, 1)], 150);
+        let settled = m.snapshot();
+        assert_eq!(act!(m.submit_reservation(NEXT)), Err(Error::CapExceeded));
+        assert!(!act!(m.confirmed_reservation(R)));
+
+        assert_eq!(act!(m.submit_usage(R, 2, Some(input))), Ok(usage));
+        for row in [reported, billed] {
+            assert_eq!(act!(m.write(row.ticket, None)), Ok(row));
+            assert_eq!(act!(m.observe_ack(row)), Ok(false));
+        }
+        for (now, scope) in [(sample(0, 0), 1), (sample(DAY, 10), 1),
+            (sample(31 * DAY, 20), 1), (sample(31 * DAY, 20), 2)] {
+            m.book.clock.sample = now;
+            assert_eq!(act!(m.submit_reservation(Request { scope, ..NEXT })), Err(Error::CapExceeded));
+            assert!(m.view.pending.is_none());
+            assert_eq!(m.snapshot(), settled);
+        }
+        assert_eq!(m.book.observe(1), Some(original));
+        assert_eq!(m.journal.usage(1), Some(report));
+        assert_eq!(m.journal.adjustment(1), Some(&billed));
+        assert_eq!(m.held(1), Some(150));
+
+        let restored = restart(m);
+        assert_eq!(restored.journal.usage(1), Some(report));
+        assert_eq!(restored.check_caps(), Err(Error::CapExceeded));
+        assert_eq!(restored.view.stop, Some(Stop::Recovery));
+    }
+}
+
+#[test]
 fn b2_missing_inconsistent_conflicting_or_disconnected() {
     for cut in 0..5 {
         let mut m = if cut == 2 { reported(MAX) } else { reserved(MAX) };
@@ -457,6 +511,7 @@ fn b7_b8_observed_high_vs_committed_high_on_owner_loss() {
         assert_eq!(new.book.accounts.days[&(1, 0)], stored);
         assert_eq!(new.held(1), Some(stored));
         assert_eq!(new.journal.usage(1).map(|u| u.estimate), committed.then_some(600));
+        assert_eq!(new.journal.usage(1).map(|u| u.exceeded), committed.then_some(true));
         assert_eq!(new.book.observe(1).unwrap().amount, 579);
     }
 }
@@ -544,6 +599,7 @@ fn c3_single_final_proof_and_occupied_identifiers() {
 fn c4_daily_budget_uses_confirmed_adjustment_only() {
     for day in [728, 729] {
         let mut m = adjusted(day);
+        assert!(!m.journal.usage(1).unwrap().exceeded);
         let t = act!(m.submit_reservation(NEXT)).unwrap();
         let before = m.snapshot();
         if day == 728 {
