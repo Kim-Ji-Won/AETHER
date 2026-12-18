@@ -1376,3 +1376,6 @@ fn f23_historical_policy_only() {
     bad.catalog.prices.0.get_mut(&(1, 1, 1)).unwrap().0.output = Some(Rate::new(5, 1).unwrap());
     assert_eq!(inspect(&file, &bad, &[], &w), Err(Reject::Accounting));
 }
+
+#[cfg(target_os = "macos")]
+mod update;
