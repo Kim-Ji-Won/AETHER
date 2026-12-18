@@ -1131,3 +1131,5 @@ fn b5_b9_late_release_never_replaces_first_failure() {
         blocked(&mut d.cost);
     }
 }
+
+mod recovery_file;
