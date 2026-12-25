@@ -12,11 +12,11 @@ pub(super) const LIVE: &str = "fixture";
 pub(super) const NEXT_FILE: &str = "fixture.next";
 pub(super) type Id = (u64, u64);
 pub(super) const ZERO: Id = (0, 0);
-const STEP: Duration = Duration::from_secs(5);
-const LIFE: Duration = Duration::from_secs(30);
-const REAP: Duration = Duration::from_secs(5);
-const HEADER: usize = 8;
-const CONTROL: usize = 128;
+pub(super) const STEP: Duration = Duration::from_secs(5);
+pub(super) const LIFE: Duration = Duration::from_secs(30);
+pub(super) const REAP: Duration = Duration::from_secs(5);
+pub(super) const HEADER: usize = 8;
+pub(super) const CONTROL: usize = 128;
 const DATA: usize = 8192;
 const LIMIT: usize = 65536;
 const COUNT: u8 = 64;
@@ -47,13 +47,13 @@ pub(super) fn ensure(ok: bool) -> TestResult<()> {
 }
 
 // macOS SDK sys/fcntl.h. No third-party dependency or general path in the protocol.
-const NOFOLLOW: i32 = 0x100;
+pub(super) const NOFOLLOW: i32 = 0x100;
 const DIRECTORY: i32 = 0x100000;
-const NONBLOCK: i32 = 4;
+pub(super) const NONBLOCK: i32 = 4;
 
-fn id(m: &fs::Metadata) -> Id { (m.dev(), m.ino()) }
+pub(super) fn id(m: &fs::Metadata) -> Id { (m.dev(), m.ino()) }
 
-fn checked(m: fs::Metadata, directory: bool) -> TestResult<Id> {
+pub(super) fn checked(m: fs::Metadata, directory: bool) -> TestResult<Id> {
     if directory {
         ensure(m.is_dir() && m.mode() & 0o7777 == 0o700)?;
     } else {
@@ -175,28 +175,38 @@ impl Drop for Area {
 pub(super) enum Tag {
     Hello = 1, Ready, Context, First, Second, Request, Previous, Target,
     Reached, Continue, Ack, Review, End,
+    Current, Try, Result, Work, Decision, Release, Released,
 }
 
 impl Tag {
     fn limit(self) -> usize {
         match self {
             Self::Context | Self::First | Self::Second | Self::Request |
-            Self::Previous | Self::Target | Self::Ack | Self::Review => DATA,
+            Self::Previous | Self::Target | Self::Ack | Self::Review | Self::Current => DATA,
             _ => CONTROL,
         }
     }
 }
 
 #[derive(Default)]
-struct Budget {
+pub(super) struct Budget {
     bytes: usize,
     frames: u8,
+    // Optional narrower limits for the lock helpers. The original bounds always apply.
+    limits: Option<(usize, u8, fn(Tag) -> usize)>,
 }
 
 impl Budget {
-    fn header(&mut self, tag: Tag, len: usize) -> TestResult<[u8; HEADER]> {
+    pub(super) fn bounded(bytes: usize, frames: u8, limit: fn(Tag) -> usize) -> Self {
+        Self { limits: Some((bytes, frames, limit)), ..Self::default() }
+    }
+
+    pub(super) fn header(&mut self, tag: Tag, len: usize) -> TestResult<[u8; HEADER]> {
         let frame = len.checked_add(HEADER).ok_or(Fault::Protocol)?;
         ensure(frame <= tag.limit() && frame <= LIMIT - self.bytes && self.frames < COUNT)?;
+        if let Some((bytes, frames, max)) = self.limits {
+            ensure(frame <= max(tag) && frame <= bytes - self.bytes && self.frames < frames)?;
+        }
         self.bytes += frame;
         self.frames += 1;
         let [hi, lo] = (len as u16).to_be_bytes();
@@ -217,6 +227,12 @@ pub(super) struct Channel {
 }
 
 impl Channel {
+    pub(super) fn bounded(start: Instant, budget: Budget) -> Self {
+        let mut pipe = Self::new(io::stdin(), io::stderr(), start);
+        pipe.budget = budget;
+        pipe
+    }
+
     fn new(mut input: impl Read + Send + 'static, mut output: impl Write + Send + 'static,
            start: Instant) -> Self {
         let (tx, tasks) = mpsc::sync_channel(1);
@@ -259,7 +275,7 @@ impl Channel {
         Ok(b)
     }
 
-    fn next(&mut self) { self.step = self.until.min(Instant::now() + STEP); }
+    pub(super) fn next(&mut self) { self.step = self.until.min(Instant::now() + STEP); }
 
     pub(super) fn send(&mut self, tag: Tag, payload: &[u8]) -> TestResult<()> {
         let header = self.budget.header(tag, payload.len())?;
@@ -274,6 +290,14 @@ impl Channel {
         let len = u16::from_be_bytes([h[6], h[7]]) as usize;
         ensure(h == self.budget.header(tag, len)?)?;
         self.io(Task::Read(len))
+    }
+
+    // #86 negative fixture. A deliberately malformed header only, no arbitrary payload.
+    pub(super) fn invalid_result_header(&mut self, length: bool) -> TestResult<()> {
+        let mut h = self.budget.header(Tag::Result, 0)?;
+        if length { h[7] = CONTROL as u8; } else { h[4] = 0; }
+        self.io(Task::Write(h.to_vec()))?;
+        Ok(())
     }
 
     pub(super) fn cut_ack(&mut self, payload: &[u8]) -> TestResult<()> {
