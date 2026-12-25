@@ -4,6 +4,7 @@ use super::*;
 use std::path::Path;
 
 mod process;
+mod locking;
 use self::process::*;
 
 const S1: u8 = 1;
@@ -29,15 +30,19 @@ struct Evidence {
 
 impl Evidence {
     fn send(&self, pipe: &mut Channel) -> TestResult<()> {
+        self.transmit(|tag, bytes| pipe.send(tag, bytes))
+    }
+
+    fn transmit(&self, mut send: impl FnMut(Tag, &[u8]) -> TestResult<()>) -> TestResult<()> {
         let mut bytes = vec![1]; // immutable book(MAX) catalog in this exact test binary
         ensure(self.history.reservations.len() <= ATTEMPTS && self.proofs.len() <= ATTEMPTS)?;
         bytes.push(self.history.reservations.len() as u8);
         for entry in &self.history.reservations { entry.put(&mut bytes); }
         bytes.push(self.proofs.len() as u8);
         for proof in &self.proofs { proof.put(&mut bytes); }
-        pipe.send(Tag::Context, &bytes)?;
-        pipe.send(Tag::First, &encode(&self.a.0)?)?;
-        pipe.send(Tag::Second, &encode(&self.b.0)?)
+        send(Tag::Context, &bytes)?;
+        send(Tag::First, &encode(&self.a.0)?)?;
+        send(Tag::Second, &encode(&self.b.0)?)
     }
 
     fn receive(pipe: &mut Channel) -> TestResult<Self> {
@@ -103,19 +108,23 @@ fn reader(pipe: &mut Channel) -> TestResult<()> {
     pipe.send(Tag::End, &[])
 }
 
+fn finding(bytes: &[u8]) -> TestResult<Finding> {
+    let mut b = bytes;
+    let r = match u8::get(&mut b)? {
+        0 => Err(u8::get(&mut b)?),
+        1 => Ok(Audit::get(&mut b)?),
+        _ => return Err(Fault::Protocol),
+    };
+    ensure(b.is_empty())?;
+    Ok(r)
+}
+
 fn reopen(area: &mut Area, e: &Evidence) -> [Finding; 2] {
     let mut peer = Peer::spawn(area, Role::Reader).unwrap();
     e.send(&mut peer.pipe).unwrap();
     let results = std::array::from_fn(|_| {
         let bytes = peer.pipe.receive(Tag::Review).unwrap();
-        let mut b = bytes.as_slice();
-        let r = match u8::get(&mut b).unwrap() {
-            0 => Err(u8::get(&mut b).unwrap()),
-            1 => Ok(Audit::get(&mut b).unwrap()),
-            _ => panic!("bad review frame"),
-        };
-        assert!(b.is_empty());
-        r
+        finding(&bytes).unwrap()
     });
     assert!(peer.pipe.receive(Tag::End).unwrap().is_empty());
     peer.finish().unwrap();
@@ -312,28 +321,41 @@ fn verify_file(name: &str, bytes: &[u8], evidence: &Evidence, w: &Witness, misre
     Ok(identity)
 }
 
-fn replace(pipe: &mut Channel, parent: File, request: SaveRequest, e: Evidence, fault: Injection)
+// Count at the actual mutation sites, independently of the supervisor's stage trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Activity {
+    entered: u8, created: u8, writes: u8, synced: u8, renamed: u8, dir_synced: u8, emitted: u8,
+}
+record!(Activity { entered, created, writes, synced, renamed, dir_synced, emitted });
+
+fn replace(pipe: &mut Channel, parent: File, request: SaveRequest, e: Evidence, fault: Injection,
+           activity: &mut Activity)
     -> TestResult<()>
 {
     let old = || verify_file(LIVE, &request.previous, &e, &e.a, false);
     let next = |name, misread| verify_file(name, &request.target, &e, &e.b, misread);
+    activity.entered += 1;
     let original = old()?;
     request.validate(&e)?;
     pipe.pause(S1, ZERO)?;
 
     let mut f = create(Path::new(NEXT_FILE))?;
+    activity.created += 1;
     let pending = regular(&f)?;
     ensure(pending.0 == original.0 && pending != original)?;
     pipe.pause(S2, pending)?;
 
     let (head, tail) = request.target.split_at(128);
     f.write_all(head)?;
+    activity.writes += 1;
     pipe.pause(PREFIX, ZERO)?;
     step(fault == Injection::Write, || f.write_all(tail))?;
+    activity.writes += 1;
     ensure(next(NEXT_FILE, fault == Injection::Misread)? == pending)?;
     pipe.pause(S3, ZERO)?;
 
     step(fault == Injection::FileSync, || f.sync_all())?;
+    activity.synced += 1;
     drop(f);
     ensure(old()? == original && next(NEXT_FILE, false)? == pending)?;
     pipe.pause(S4, ZERO)?;
@@ -342,12 +364,14 @@ fn replace(pipe: &mut Channel, parent: File, request: SaveRequest, e: Evidence, 
     // indeterminate result in both notification-loss cases.
     if fault == Injection::BeforeRename { return Err(Fault::Lost); }
     fs::rename(NEXT_FILE, LIVE)?;
+    activity.renamed += 1;
     ensure(next(LIVE, false)? == pending)?;
     ensure(matches!(fs::symlink_metadata(NEXT_FILE), Err(x) if x.kind() == io::ErrorKind::NotFound))?;
     pipe.pause(S5, ZERO)?;
     if fault == Injection::AfterRename { return Err(Fault::Lost); }
 
     step(fault == Injection::DirSync, || parent.sync_all())?;
+    activity.dir_synced += 1;
     if fault == Injection::LostSync { return Err(Fault::Lost); }
     ensure(next(LIVE, false)? == pending)?;
     pipe.pause(S6, ZERO)?;
@@ -355,10 +379,11 @@ fn replace(pipe: &mut Channel, parent: File, request: SaveRequest, e: Evidence, 
     let ack = SaveAck { key: request.key, completed: S6, target: request.target };
     if fault == Injection::TornAck { return pipe.cut_ack(&ack.frame()); }
     pipe.send(Tag::Ack, &ack.frame())?;
+    activity.emitted += 1;
     pipe.pause(S7, ZERO)
 }
 
-fn writer(pipe: &mut Channel, parent: File, run: u64) -> TestResult<()> {
+fn submission(pipe: &mut Channel, run: u64) -> TestResult<(Evidence, SaveRequest, Injection)> {
     let e = Evidence::receive(pipe)?;
     let bytes = pipe.receive(Tag::Request)?;
     let mut b = bytes.as_slice();
@@ -369,7 +394,12 @@ fn writer(pipe: &mut Channel, parent: File, run: u64) -> TestResult<()> {
     let previous = pipe.receive(Tag::Previous)?;
     let target = pipe.receive(Tag::Target)?;
     let r = SaveRequest { key, previous, target };
-    match replace(pipe, parent, r, e, fault) {
+    Ok((e, r, fault))
+}
+
+fn writer(pipe: &mut Channel, parent: File, run: u64) -> TestResult<()> {
+    let (e, r, fault) = submission(pipe, run)?;
+    match replace(pipe, parent, r, e, fault, &mut Activity::default()) {
         Ok(()) if fault == Injection::TornAck => Ok(()), // EOF inside the frame
         Ok(()) => pipe.send(Tag::End, &[]),
         // A broken control channel is not a storage refusal with a clean exit.
